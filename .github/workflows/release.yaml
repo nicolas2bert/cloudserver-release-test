@@ -21,11 +21,17 @@ jobs:
   plan:
     runs-on: ubuntu-latest
     outputs:
-      branches: ${{ steps.list.outputs.branches }}
+      releases: ${{ steps.list.outputs.releases }}
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Example: development/9.5 gives [{"branch":"development/9.5","version":"9.5.18"},
+      #                                 {"branch":"development/9.6","version":"9.6.9"}, ...].
       - id: list
         env:
-          GH_TOKEN: ${{ github.token }}
           FROM: ${{ inputs.branch }}
         run: |
           line=$(sed -E 's#^(hotfix|development)/##' <<< "$FROM")
@@ -33,13 +39,26 @@ jobs:
           if [ "$(printf '%s\n' 9.0 "$line" | sort -V | head -1)" != 9.0 ]; then
             echo "::error::$FROM builds differently: run release.yaml from that branch"; exit 1
           fi
+          if ! git rev-parse -q --verify "origin/$FROM" > /dev/null; then echo "::error::No branch $FROM"; exit 1; fi
           case "$FROM" in
-            hotfix/*) branches=$(gh api "repos/$GITHUB_REPOSITORY/branches/$FROM" --jq .name || true) ;;
-            *) branches=$(gh api "repos/$GITHUB_REPOSITORY/branches?per_page=100" --paginate --jq '.[].name' |
-                 grep -E '^development/[0-9.]+$' | sort -V | sed -n "\#^$FROM\$#,\$p") ;;
+            hotfix/*) branches=$FROM ;;
+            *) branches=$(git branch -r --format='%(refname:lstrip=3)' | grep -E '^development/[0-9.]+$' |
+                 sort -V | sed -n "\#^$FROM\$#,\$p") ;;
           esac
-          if [ -z "$branches" ]; then echo "::error::No branch $FROM"; exit 1; fi
-          echo "branches=$(jq -Rnc '[inputs]' <<< "$branches")" >> "$GITHUB_OUTPUT"
+          for branch in $branches; do
+            # hotfix/9.3.13 gets the next 9.3.13-N tag (from 1), development/9.5 the next 9.5.N tag (from 0).
+            case "$branch" in
+              hotfix/*) prefix="${branch#hotfix/}-"; none=0 ;;
+              *) prefix="${branch#development/}."; none=-1 ;;
+            esac
+            last=$(git tag -l "$prefix*" | sed "s/^$prefix//" | grep -E '^[0-9]+$' | sort -n | tail -1)
+            # bert-e merges a change into every later development branch, so checking the first one is enough.
+            if [ "$branch" = "$FROM" ] && [ -n "$last" ] && [ -z "$(git rev-list "$prefix$last..origin/$branch")" ]; then
+              echo "::error::Nothing to release: $FROM has no commit since $prefix$last"; exit 1
+            fi
+            jq -nc --arg branch "$branch" --arg version "$prefix$((${last:-$none} + 1))" '$ARGS.named' >> "$RUNNER_TEMP/releases"
+          done
+          echo "releases=$(jq -sc . "$RUNNER_TEMP/releases")" >> "$GITHUB_OUTPUT"
 
   release:
     needs: plan
@@ -50,25 +69,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        branch: ${{ fromJson(needs.plan.outputs.branches) }}
+        include: ${{ fromJson(needs.plan.outputs.releases) }}
+    env:
+      VERSION: ${{ matrix.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           ref: ${{ matrix.branch }}
           fetch-depth: 0
-
-      # hotfix/9.3.13 gets the next 9.3.13-N tag (from 1), development/9.5 the next 9.5.N tag (from 0).
-      - name: Pick the version
-        env:
-          BRANCH: ${{ matrix.branch }}
-        run: |
-          case "$BRANCH" in
-            hotfix/*) prefix="${BRANCH#hotfix/}-"; none=0 ;;
-            *) prefix="${BRANCH#development/}."; none=-1 ;;
-          esac
-          last=$(git tag -l "$prefix*" | sed "s/^$prefix//" | grep -E '^[0-9]+$' | sort -n | tail -1)
-          echo "VERSION=$prefix$((${last:-$none} + 1))" >> "$GITHUB_ENV"
 
       # Push the tag first: if another release already took this version, the push is refused
       # and nothing gets published.
